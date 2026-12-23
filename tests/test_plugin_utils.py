@@ -229,3 +229,16 @@ def test_singular_geotransform_raises():
 def test_layer_file_path_strips_provider_options():
     assert pu.layer_file_path("/data/my image.tif|layername=a") == "/data/my image.tif"
     assert pu.layer_file_path("C:\\data\\img.tif") == "C:\\data\\img.tif"
+
+
+@pytest.mark.parametrize(
+    "installed, labels",
+    [
+        (True, ["SamGeo3 (SAM3)", "SamGeo2 (SAM2)", "SamGeo (SAM1)"]),
+        (False, ["SamGeo3 (SAM3)", "SamGeo (SAM1)"]),
+    ],
+)
+def test_sam2_is_only_offered_when_it_is_installed(monkeypatch, installed, labels):
+    spec = object() if installed else None
+    monkeypatch.setattr("importlib.util.find_spec", lambda _name: spec)
+    assert pu.model_labels() == labels

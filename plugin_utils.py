@@ -4,6 +4,7 @@ This module must not import ``qgis`` or any Qt binding, so its logic can be
 unit tested without a running QGIS instance.
 """
 
+import importlib.util
 import os
 import re
 
@@ -50,6 +51,22 @@ _FORMAT_EXTENSIONS = (
     ("Shapefile", ".shp"),
     ("Raster", ".tif"),
 )
+
+
+def model_labels():
+    """Return the choices of the model combo.
+
+    SAM2 is only listed when ``sam2`` can be imported. The dependency installer
+    leaves it out: PyPI only has its source, and building that downloads a
+    second copy of torch.
+
+    Returns:
+        A list of labels, default first.
+    """
+    labels = ["SamGeo3 (SAM3)", "SamGeo2 (SAM2)", "SamGeo (SAM1)"]
+    if importlib.util.find_spec("sam2") is None:
+        labels.remove("SamGeo2 (SAM2)")
+    return labels
 
 
 def model_family(label):

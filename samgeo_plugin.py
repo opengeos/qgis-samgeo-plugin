@@ -62,6 +62,7 @@ from .plugin_utils import (
     mask_attributes,
     model_constructor_kwargs,
     model_family,
+    model_labels,
     model_weight_options,
     output_extension,
     scaled_size,
@@ -499,7 +500,7 @@ class SamGeoPlugin:
         version_row = QHBoxLayout()
         version_row.addWidget(QLabel("Model:"))
         self.model_combo = QComboBox()
-        self.model_combo.addItems(["SamGeo3 (SAM3)", "SamGeo2 (SAM2)", "SamGeo (SAM1)"])
+        self.model_combo.addItems(model_labels())
         version_row.addWidget(self.model_combo)
         backend_layout.addLayout(version_row)
 
