@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -96,3 +97,26 @@ def test_keeps_proj_data_when_its_version_cannot_be_read(
     use_qgis_proj(monkeypatch, str(broken))
     vm._fix_proj_data(str(site_packages))
     assert os.environ["PROJ_DATA"] == str(broken)
+
+
+def test_skips_a_venv_copy_with_another_major_version(
+    site_packages, tmp_path, monkeypatch
+):
+    make_proj_db(site_packages / "rasterio" / "proj_data", 2, 0)
+    use_qgis_proj(monkeypatch, make_proj_db(tmp_path / "qgis", 1, 4))
+    vm._fix_proj_data(str(site_packages))
+    pyproj = site_packages / "pyproj" / "proj_dir" / "share" / "proj"
+    assert os.environ["PROJ_DATA"] == str(pyproj)
+
+
+def test_skips_a_venv_copy_without_a_version_number(
+    site_packages, tmp_path, monkeypatch
+):
+    broken = make_proj_db(site_packages / "rasterio" / "proj_data", 1, 10)
+    with closing(sqlite3.connect(os.path.join(broken, "proj.db"))) as db:
+        db.execute("UPDATE metadata SET value = NULL")
+        db.commit()
+    use_qgis_proj(monkeypatch, make_proj_db(tmp_path / "qgis", 1, 4))
+    vm._fix_proj_data(str(site_packages))
+    pyproj = site_packages / "pyproj" / "proj_dir" / "share" / "proj"
+    assert os.environ["PROJ_DATA"] == str(pyproj)

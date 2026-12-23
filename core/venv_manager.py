@@ -956,7 +956,7 @@ def _proj_layout_version(folder: str) -> Optional[Tuple[int, int]]:
             int(rows["DATABASE.LAYOUT.VERSION.MAJOR"]),
             int(rows["DATABASE.LAYOUT.VERSION.MINOR"]),
         )
-    except (sqlite3.Error, KeyError, ValueError):
+    except (sqlite3.Error, KeyError, TypeError, ValueError):
         return None
 
 
@@ -976,19 +976,26 @@ def _fix_proj_data(site_packages: str) -> None:
     if qgis_proj:
         qgis_versions = map(_proj_layout_version, qgis_proj.split(os.pathsep))
         qgis_version = next((v for v in qgis_versions if v), None)
-        venv_version, venv_proj = max(
-            (_proj_layout_version(folder) or (0, 0), folder)
+        venv_versions = {
+            folder: _proj_layout_version(folder)
             for folder in (
                 os.path.join(site_packages, "pyproj", "proj_dir", "share", "proj"),
                 os.path.join(site_packages, "rasterio", "proj_data"),
                 os.path.join(site_packages, "pyogrio", "proj_data"),
             )
-        )
-        if (
-            qgis_version
-            and venv_version[0] == qgis_version[0]
-            and venv_version[1] > qgis_version[1]
-        ):
+        }
+        newer = [
+            (version, folder)
+            for folder, version in venv_versions.items()
+            if version
+            and qgis_version
+            and version[0] == qgis_version[0]
+            and version[1] > qgis_version[1]
+        ]
+        if newer:
+            # Only one folder: rasterio takes a list for a single path and then
+            # finds no proj.db at all.
+            _, venv_proj = max(newer)
             os.environ["PROJ_DATA"] = venv_proj
             os.environ["PROJ_LIB"] = venv_proj
             _log(f"Set PROJ_DATA={venv_proj}", Qgis.MessageLevel.Info)
