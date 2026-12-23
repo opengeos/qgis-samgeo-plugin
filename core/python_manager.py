@@ -37,7 +37,11 @@ PYTHON_VERSIONS = {
     (3, 11): "3.11.11",
     (3, 12): "3.12.8",
     (3, 13): "3.13.1",
+    (3, 14): "3.14.6",
 }
+
+# Release tags of the Python versions that RELEASE_TAG does not have
+RELEASE_TAGS = {(3, 14): "20260718"}
 
 
 def _log(message: str, level=Qgis.MessageLevel.Info):
@@ -136,13 +140,22 @@ def get_standalone_python_path() -> str:
 
 
 def standalone_python_exists() -> bool:
-    """Check if standalone Python is already installed.
+    """Check if standalone Python is installed in the version that QGIS uses.
 
     Returns:
-        True if the standalone Python executable exists.
+        True if the standalone Python executable exists and has the major and
+        minor version of the QGIS Python.
     """
     python_path = get_standalone_python_path()
-    return os.path.exists(python_path)
+    major, minor = get_qgis_python_version()
+    # Each version has a file with its number next to the executable.
+    if sys.platform == "win32":
+        version_file = f"python{major}{minor}.dll"
+    else:
+        version_file = f"python{major}.{minor}"
+    return os.path.exists(python_path) and os.path.exists(
+        os.path.join(os.path.dirname(python_path), version_file)
+    )
 
 
 def _get_platform_info() -> Tuple[str, str]:
@@ -175,14 +188,15 @@ def get_download_url() -> str:
         Full URL for downloading the Python standalone archive.
     """
     python_version = get_python_full_version()
+    release_tag = RELEASE_TAGS.get(get_qgis_python_version(), RELEASE_TAG)
     platform_str, ext = _get_platform_info()
 
     filename = (
-        f"cpython-{python_version}+{RELEASE_TAG}-{platform_str}-install_only{ext}"
+        f"cpython-{python_version}+{release_tag}-{platform_str}-install_only{ext}"
     )
     url = (
         f"https://github.com/astral-sh/python-build-standalone/releases/"
-        f"download/{RELEASE_TAG}/{filename}"
+        f"download/{release_tag}/{filename}"
     )
     return url
 

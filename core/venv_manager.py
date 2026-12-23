@@ -307,7 +307,8 @@ def _select_cuda_index(gpu_info: dict) -> Optional[str]:
     if needs_cu128:
         cuda_index = "cu128"
     else:
-        if (
+        # The cu124 index has no wheels for Python 3.14 and later.
+        if sys.version_info >= (3, 14) or (
             sys.platform == "win32"
             and driver_major is not None
             and driver_major >= _CUDA_DRIVER_REQUIREMENTS.get("cu126", 0)
@@ -2729,10 +2730,18 @@ def get_venv_status() -> Tuple[bool, str]:
     Returns:
         Tuple of (is_ready, message).
     """
-    from .python_manager import get_python_full_version, standalone_python_exists
+    from .python_manager import (
+        get_python_full_version,
+        get_standalone_python_path,
+        standalone_python_exists,
+    )
 
     if not standalone_python_exists():
-        if sys.platform == "win32" and venv_exists():
+        if (
+            sys.platform == "win32"
+            and venv_exists()
+            and not os.path.exists(get_standalone_python_path())
+        ):
             pass  # venv was created with QGIS Python fallback
         else:
             _log("get_venv_status: standalone Python not found", Qgis.MessageLevel.Info)
@@ -2821,6 +2830,8 @@ def create_venv_and_install(
     from .python_manager import (
         download_python_standalone,
         get_python_full_version,
+        get_standalone_python_path,
+        remove_standalone_python,
         standalone_python_exists,
     )
     from .uv_manager import download_uv
@@ -2853,6 +2864,13 @@ def create_venv_and_install(
 
     # Step 1: Download Python standalone (0-10%)
     if not standalone_python_exists():
+        if os.path.exists(get_standalone_python_path()):
+            # QGIS has moved to another Python version. A venv that was made with
+            # the old standalone Python cannot be used either.
+            for removed, msg in (remove_venv(), remove_standalone_python()):
+                if not removed:
+                    return False, msg
+
         python_version = get_python_full_version()
         _log(
             f"Downloading Python {python_version} standalone...", Qgis.MessageLevel.Info
