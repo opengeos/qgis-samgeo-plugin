@@ -37,7 +37,11 @@ PYTHON_VERSIONS = {
     (3, 11): "3.11.11",
     (3, 12): "3.12.8",
     (3, 13): "3.13.1",
+    (3, 14): "3.14.6",
 }
+
+# Release tags of the Python versions that RELEASE_TAG does not have
+RELEASE_TAGS = {(3, 14): "20260718"}
 
 
 def _log(message: str, level=Qgis.MessageLevel.Info):
@@ -175,14 +179,15 @@ def get_download_url() -> str:
         Full URL for downloading the Python standalone archive.
     """
     python_version = get_python_full_version()
+    release_tag = RELEASE_TAGS.get(get_qgis_python_version(), RELEASE_TAG)
     platform_str, ext = _get_platform_info()
 
     filename = (
-        f"cpython-{python_version}+{RELEASE_TAG}-{platform_str}-install_only{ext}"
+        f"cpython-{python_version}+{release_tag}-{platform_str}-install_only{ext}"
     )
     url = (
         f"https://github.com/astral-sh/python-build-standalone/releases/"
-        f"download/{RELEASE_TAG}/{filename}"
+        f"download/{release_tag}/{filename}"
     )
     return url
 

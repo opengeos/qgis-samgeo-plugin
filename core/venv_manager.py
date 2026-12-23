@@ -307,7 +307,8 @@ def _select_cuda_index(gpu_info: dict) -> Optional[str]:
     if needs_cu128:
         cuda_index = "cu128"
     else:
-        if (
+        # The cu124 index has no wheels for Python 3.14 and later.
+        if sys.version_info >= (3, 14) or (
             sys.platform == "win32"
             and driver_major is not None
             and driver_major >= _CUDA_DRIVER_REQUIREMENTS.get("cu126", 0)
