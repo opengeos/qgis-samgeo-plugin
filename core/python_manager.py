@@ -140,13 +140,22 @@ def get_standalone_python_path() -> str:
 
 
 def standalone_python_exists() -> bool:
-    """Check if standalone Python is already installed.
+    """Check if standalone Python is installed in the version that QGIS uses.
 
     Returns:
-        True if the standalone Python executable exists.
+        True if the standalone Python executable exists and has the major and
+        minor version of the QGIS Python.
     """
     python_path = get_standalone_python_path()
-    return os.path.exists(python_path)
+    major, minor = get_qgis_python_version()
+    # Each version has a file with its number next to the executable.
+    if sys.platform == "win32":
+        version_file = f"python{major}{minor}.dll"
+    else:
+        version_file = f"python{major}.{minor}"
+    return os.path.exists(python_path) and os.path.exists(
+        os.path.join(os.path.dirname(python_path), version_file)
+    )
 
 
 def _get_platform_info() -> Tuple[str, str]:
