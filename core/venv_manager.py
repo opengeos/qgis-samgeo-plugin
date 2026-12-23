@@ -427,6 +427,25 @@ def _get_uv_ssl_flags() -> List[str]:
     ]
 
 
+def _get_uv_upgrade_flags(package_specs: List[str], cuda_enabled: bool) -> List[str]:
+    """Get the uv flags that upgrade the packages of the batch install.
+
+    Unlike pip, uv also upgrades all dependencies with ``--upgrade``. On Windows
+    that replaces a CUDA torch with the newer PyPI build, which is CPU-only, so
+    there only the batch packages themselves are upgraded.
+
+    Args:
+        package_specs: Package specifiers of the batch.
+        cuda_enabled: Whether to install CUDA-enabled PyTorch.
+
+    Returns:
+        List of uv command-line flags.
+    """
+    if cuda_enabled and sys.platform == "win32":
+        return [arg for spec in package_specs for arg in ("--upgrade-package", spec)]
+    return ["--upgrade"]
+
+
 def _is_network_error(output: str) -> bool:
     """Detect transient network/connection errors in pip output.
 
@@ -2213,8 +2232,8 @@ def install_dependencies(
                 "install",
                 "--python",
                 python_path,
-                "--upgrade",
             ]
+            pip_args.extend(_get_uv_upgrade_flags(batch_specs, cuda_enabled))
             pip_args.extend(_get_uv_ssl_flags())
             pip_args.extend(batch_specs)
             base_cmd = [uv_path] + pip_args
@@ -2322,8 +2341,10 @@ def install_dependencies(
                                 "install",
                                 "--python",
                                 python_path,
-                                "--upgrade",
                             ]
+                            retry_args.extend(
+                                _get_uv_upgrade_flags(retry_specs, cuda_enabled)
+                            )
                             retry_args.extend(_get_uv_ssl_flags())
                             retry_args.extend(retry_specs)
                             retry_cmd = [uv_path] + retry_args
@@ -2990,7 +3011,8 @@ def create_venv_and_install(
     _write_deps_hash()
 
     if cuda_enabled and not _cuda_fell_back and not _driver_too_old:
-        _write_cuda_flag("cuda")
+        # "cuda" means that the smoke test above has passed.
+        _write_cuda_flag("cuda_fallback" if _cuda_smoke_failed else "cuda")
     elif cuda_enabled and _cuda_fell_back:
         _write_cuda_flag("cuda_fallback")
     else:
