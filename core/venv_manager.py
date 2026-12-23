@@ -12,10 +12,13 @@ import os
 import platform
 import re
 import shutil
+import sqlite3
 import subprocess  # nosec B404
 import sys
 import tempfile
 import time
+from contextlib import closing
+from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from qgis.core import Qgis, QgsMessageLog
@@ -933,28 +936,62 @@ def _add_windows_dll_directories(site_packages: str) -> None:
     os.environ["PATH"] = os.pathsep.join(path_parts)
 
 
+def _proj_layout_version(folder: str) -> Optional[Tuple[int, int]]:
+    """Read the layout version of the proj.db in a folder.
+
+    Args:
+        folder: Folder that may contain a proj.db.
+
+    Returns:
+        The (major, minor) layout version, or None if it cannot be read.
+    """
+    proj_db = os.path.join(folder, "proj.db")
+    if not os.path.isfile(proj_db):
+        return None
+    try:
+        uri = Path(proj_db).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            rows = dict(db.execute("SELECT key, value FROM metadata"))
+        return (
+            int(rows["DATABASE.LAYOUT.VERSION.MAJOR"]),
+            int(rows["DATABASE.LAYOUT.VERSION.MINOR"]),
+        )
+    except (sqlite3.Error, KeyError, ValueError):
+        return None
+
+
 def _fix_proj_data(site_packages: str) -> None:
     """Set PROJ_DATA/PROJ_LIB and GDAL_DATA for the venv's geospatial libraries.
+
+    PROJ_DATA counts for the whole process, QGIS included. PROJ reads a proj.db
+    that is newer than itself (same major layout version) but refuses an older
+    one, so the venv's copy only replaces one that QGIS set if it is newer.
+    When PROJ_DATA is not set, the venv's libraries find their own copy.
 
     Args:
         site_packages: Path to the venv's site-packages directory.
     """
     # --- PROJ database ---
-    proj_candidates = [
-        os.path.join(site_packages, "pyproj", "proj_dir", "share", "proj"),
-        os.path.join(site_packages, "rasterio", "proj_data"),
-        os.path.join(site_packages, "pyogrio", "proj_data"),
-    ]
-
-    for candidate in proj_candidates:
-        proj_db = os.path.join(candidate, "proj.db")
-        if os.path.exists(proj_db):
-            os.environ["PROJ_DATA"] = candidate
-            os.environ["PROJ_LIB"] = candidate
-            _log(f"Set PROJ_DATA={candidate}", Qgis.MessageLevel.Info)
-            break
-    else:
-        _log("No venv proj.db found; PROJ_DATA unchanged", Qgis.MessageLevel.Warning)
+    qgis_proj = os.environ.get("PROJ_DATA") or os.environ.get("PROJ_LIB")
+    if qgis_proj:
+        qgis_versions = map(_proj_layout_version, qgis_proj.split(os.pathsep))
+        qgis_version = next((v for v in qgis_versions if v), None)
+        venv_version, venv_proj = max(
+            (_proj_layout_version(folder) or (0, 0), folder)
+            for folder in (
+                os.path.join(site_packages, "pyproj", "proj_dir", "share", "proj"),
+                os.path.join(site_packages, "rasterio", "proj_data"),
+                os.path.join(site_packages, "pyogrio", "proj_data"),
+            )
+        )
+        if (
+            qgis_version
+            and venv_version[0] == qgis_version[0]
+            and venv_version[1] > qgis_version[1]
+        ):
+            os.environ["PROJ_DATA"] = venv_proj
+            os.environ["PROJ_LIB"] = venv_proj
+            _log(f"Set PROJ_DATA={venv_proj}", Qgis.MessageLevel.Info)
 
     # --- GDAL data ---
     gdal_candidates = [
