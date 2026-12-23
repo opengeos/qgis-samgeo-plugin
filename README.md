@@ -136,7 +136,7 @@ qgis
 
 1. In the **Model** tab, select your preferred SAM version:
    - **SamGeo3 (SAM3)**: Latest version with text prompts support
-   - **SamGeo2 (SAM2)**: Second generation SAM
+   - **SamGeo2 (SAM2)**: Second generation SAM. Only listed when the `sam2` package is installed. The plugin's dependency installer does not install it. In a conda environment, run `pip install "segment-geospatial[samgeo2]"` and restart QGIS
    - **SamGeo (SAM1)**: Original SAM model
 2. Pick the model weights. The list follows the selected version:
    - SAM3: `facebook/sam3` (default) or `facebook/sam3.1` (meta backend only)
