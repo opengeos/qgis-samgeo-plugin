@@ -56,6 +56,7 @@ from .plugin_utils import (
     SOURCE_FIELD,
     TILE_OVERLAP_DEFAULT,
     TILE_SIZE_DEFAULT,
+    default_model_weight,
     default_output_path,
     failed_tile_messages,
     is_geotiff,
@@ -1134,6 +1135,19 @@ class SamGeoPlugin:
 
             # Import and initialize the appropriate model
             if family == "sam3":
+                if (
+                    backend == "meta"
+                    and weight_name == default_model_weight(family)
+                    and not samgeo.samgeo3.SAM3_META_AVAILABLE
+                ):
+                    # The sam3 package cannot be imported, e.g. on macOS.
+                    backend = "transformers"
+                    self.backend_combo.setCurrentText(backend)
+                    self.log_message(
+                        "The meta backend is not available; "
+                        "using the transformers backend instead.",
+                        level=Qgis.MessageLevel.Warning,
+                    )
                 self.sam = samgeo.SamGeo3(
                     backend=backend,
                     device=device,
@@ -1141,7 +1155,7 @@ class SamGeoPlugin:
                     enable_inst_interactivity=enable_interactive,
                     **weight_kwargs,
                 )
-                model_name = "SamGeo3"
+                model_name = f"SamGeo3, {backend} backend"
             elif family == "sam2":
                 self.sam = samgeo.SamGeo2(
                     device=device,
