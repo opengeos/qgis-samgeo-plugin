@@ -237,6 +237,24 @@ def test_unload_during_a_run(app, plugin):
     plugin.sam = sam
 
 
+def test_unload_during_a_long_tile(app, plugin, monkeypatch):
+    sam = plugin.sam
+    sam.hold.clear()
+    plugin.segment_by_text()
+    wait_until(app, lambda: sam.tiles == [0])
+    worker = plugin._tiled_worker
+    monkeypatch.setattr(worker, "wait", lambda _msecs: False)
+    plugin.unload()
+    # The application would delete a running thread that is its child.
+    assert worker.parent() is None
+    assert tsw._unfinished == {worker}
+    sam.hold.set()
+    wait_until(app, lambda: not tsw._unfinished)
+    assert worker.isFinished()
+    assert sam.tiles == [0]
+    plugin.sam = sam
+
+
 def test_cancel_during_resampling(app, plugin, monkeypatch):
     def translate(_output, _source, **options):
         while options["callback"](0.5, "", None):

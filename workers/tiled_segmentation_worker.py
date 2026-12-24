@@ -13,6 +13,9 @@ from qgis.PyQt.QtCore import QThread, pyqtSignal
 
 from ..plugin_utils import failed_tile_messages
 
+# Workers that outlive the plugin, see keep_until_finished().
+_unfinished = set()
+
 
 class TilesCancelled(Exception):
     """Raised between two tiles after the user has cancelled the run."""
@@ -62,6 +65,15 @@ class TiledSegmentationWorker(QThread):
     def cancel(self):
         """Ask the run to stop after the current tile."""
         self._cancel_requested = True
+
+    def keep_until_finished(self):
+        """Hold a reference to the running thread until it has finished.
+
+        Do not give it a Qt parent for that: the application deletes its
+        children when QGIS quits, and Qt aborts if one is a running thread.
+        """
+        _unfinished.add(self)
+        self.finished.connect(lambda: _unfinished.discard(self))
 
     def run(self):
         """Run the segmentation."""

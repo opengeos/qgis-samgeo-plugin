@@ -323,8 +323,7 @@ class SamGeoPlugin:
             worker.finished.disconnect(self._on_tiled_finished)
             worker.cancel()
             if not worker.wait(5000):
-                worker.setParent(QCoreApplication.instance())
-                worker.finished.connect(worker.deleteLater)
+                worker.keep_until_finished()
 
         # Clean up deps installer
         if self._deps_install_worker is not None:
