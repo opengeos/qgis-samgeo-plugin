@@ -178,6 +178,8 @@ SAM works best on image patches of about a thousand pixels, so a text prompt ove
 2. Optionally change the **Processing scale**. Below 100% segments a coarser copy of the image (faster, suits large objects); above 100% an upsampled copy (slower, can help with small objects). The mask keeps the processing resolution
 3. Click **Segment by Text**
 
+The tiles are processed in the background, so QGIS stays usable. The progress bar counts the tiles, and **Cancel** stops the run after the current tile without saving anything. The plugin asks before it starts a run with more than 100 tiles.
+
 Tiled mode reads the file directly, so you do not need to click **Set Image from Layer** or **Set Image from File** first; it uses the current image, else the selected raster layer, else the image file on the Model tab. The merged result is saved right away with the Output tab settings (format, path, unique values, add to map). Afterwards set the image again before using point or box prompts.
 
 ##### Point-Based Segmentation (Interactive tab)
