@@ -1143,13 +1143,17 @@ class SamGeoPlugin:
                 )
                 model_name = "SamGeo3"
             elif family == "sam2":
+                # The default is the automatic mask generator, which takes no
+                # prompts. The plugin only works with prompts.
                 self.sam = samgeo.SamGeo2(
+                    automatic=False,
                     device=device,
                     **weight_kwargs,
                 )
                 model_name = "SamGeo2"
             else:
                 self.sam = samgeo.SamGeo(
+                    automatic=False,
                     device=device,
                     **weight_kwargs,
                 )
@@ -1292,7 +1296,7 @@ class SamGeoPlugin:
             self.sam.generate_masks(prompt, min_size=min_size, max_size=max_size)
             self._record_mask_result(PROMPT_TEXT)
 
-            num_masks = len(self.sam.masks) if self.sam.masks else 0
+            num_masks = self._mask_count()
             self.results_text.setText(
                 f"Text Segmentation Results:\n"
                 f"Prompt: {prompt}\n"
@@ -1721,26 +1725,19 @@ class SamGeoPlugin:
             self.point_status_label.setStyleSheet("color: orange;")
             QCoreApplication.processEvents()
 
-            import numpy as np
-
-            point_coords = np.array(self.point_coords)
-            point_labels = np.array(self.point_labels)
-
-            # Use appropriate method based on model type
-            if hasattr(self.sam, "generate_masks_by_points"):
-                self.sam.generate_masks_by_points(
-                    point_coords=point_coords.tolist(),
-                    point_labels=point_labels.tolist(),
+            if self._uses_predictor():
+                self.sam.predict(
+                    point_coords=self.point_coords,
+                    point_labels=self.point_labels,
                 )
             else:
-                # Fallback for older SamGeo versions
-                self.sam.predict(
-                    point_coords=point_coords,
-                    point_labels=point_labels,
+                self.sam.generate_masks_by_points(
+                    point_coords=self.point_coords,
+                    point_labels=self.point_labels,
                 )
             self._record_mask_result(PROMPT_POINT)
 
-            num_masks = len(self.sam.masks) if self.sam.masks else 0
+            num_masks = self._mask_count()
             self.results_text.setText(
                 f"Point Segmentation Results:\n"
                 f"Points used: {len(self.point_coords)}\n"
@@ -1837,17 +1834,14 @@ class SamGeoPlugin:
             self.box_status_label.setStyleSheet("color: orange;")
             QCoreApplication.processEvents()
 
-            # Use appropriate method based on model type
-            if hasattr(self.sam, "generate_masks_by_boxes"):
-                self.sam.generate_masks_by_boxes(boxes=[self.box_coords])
+            if self._uses_predictor():
+                # ``predict`` ignores a box that is not a list.
+                self.sam.predict(boxes=list(self.box_coords))
             else:
-                # Fallback for older SamGeo versions
-                import numpy as np
-
-                self.sam.predict(box=np.array(self.box_coords))
+                self.sam.generate_masks_by_boxes(boxes=[self.box_coords])
             self._record_mask_result(PROMPT_BOX)
 
-            num_masks = len(self.sam.masks) if self.sam.masks else 0
+            num_masks = self._mask_count()
             self.results_text.setText(
                 f"Box Segmentation Results:\n"
                 f"Box: {self.box_coords}\n"
@@ -2136,7 +2130,7 @@ class SamGeoPlugin:
             )
             self._record_mask_result(PROMPT_BATCH_POINT)
 
-            num_masks = len(self.sam.masks) if self.sam.masks else 0
+            num_masks = self._mask_count()
 
             # Update results
             result_text = (
@@ -2200,7 +2194,7 @@ class SamGeoPlugin:
         if not self.auto_show_check.isChecked():
             return
 
-        if self.sam is None or self.sam.masks is None or len(self.sam.masks) == 0:
+        if self._mask_count() == 0:
             return
 
         try:
@@ -2305,6 +2299,47 @@ class SamGeoPlugin:
         self.last_prompt_type = None
         self.mask_source_path = None
 
+    def _uses_predictor(self):
+        """Return True for SAM1 and SAM2, which answer prompts with ``predict``."""
+        return not hasattr(self.sam, "generate_masks_by_points")
+
+    def _mask_count(self):
+        """Return how many objects the current masks hold.
+
+        SAM1 and SAM2 return several candidate masks for a single object, and
+        only the one with the best score is saved.
+
+        Returns:
+            The number of objects, 0 without a model or masks.
+        """
+        masks = getattr(self.sam, "masks", None)
+        if masks is None:
+            return 0
+        if self._uses_predictor():
+            return 1 if masks[self.sam.scores.argmax()].any() else 0
+        return len(masks)
+
+    def _save_mask_raster(self, output, unique):
+        """Write the current masks to a raster file.
+
+        Args:
+            output: Path of the GeoTIFF to write.
+            unique: Give each object its own value (1, 2, ...) instead of 255.
+        """
+        if not self._uses_predictor():
+            self.sam.save_masks(output=output, unique=unique)
+            return
+
+        # ``save_masks`` of SAM1 and SAM2 only takes automatic masks.
+        value = 1 if unique else 255
+        # samgeo writes a GeoTIFF only for this exact suffix, not for .tiff.
+        geotiff = output if output.endswith(".tif") else f"{output}.tmp.tif"
+        self.sam.save_prediction(geotiff, mask_multiplier=value, dtype="uint8")
+        if geotiff != output:
+            os.replace(geotiff, output)
+        # SAM1 does not record the score that goes with the raster value.
+        self.sam.mask_scores = {value: float(max(self.sam.scores))}
+
     def _write_masks(self):
         """Write the current masks using the Output tab settings.
 
@@ -2323,7 +2358,7 @@ class SamGeoPlugin:
         layer_name = "samgeo_masks" if use_temp_file else os.path.basename(output_path)
 
         if "Raster" in format_text:
-            self.sam.save_masks(output=output_path, unique=unique)
+            self._save_mask_raster(output_path, unique)
 
             if self.add_to_map_check.isChecked():
                 layer = QgsRasterLayer(output_path, layer_name)
@@ -2336,7 +2371,7 @@ class SamGeoPlugin:
         temp_raster = temp_file.name
         temp_file.close()
         try:
-            self.sam.save_masks(output=temp_raster, unique=unique)
+            self._save_mask_raster(temp_raster, unique)
 
             try:
                 from ._samgeo_lib import get_samgeo
@@ -2422,7 +2457,7 @@ class SamGeoPlugin:
 
     def save_masks(self):
         """Save the segmentation masks."""
-        if self.sam is None or self.sam.masks is None or len(self.sam.masks) == 0:
+        if self._mask_count() == 0:
             self.show_error("No masks to save. Please run segmentation first.")
             return
 
