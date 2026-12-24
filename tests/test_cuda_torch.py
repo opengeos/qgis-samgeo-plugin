@@ -108,7 +108,7 @@ def test_other_installs_still_upgrade_torch(
     assert uv.installed["torch"] == PYPI["torch"]
 
 
-def test_cuda_marker_is_not_written_when_the_smoke_test_fails(monkeypatch, tmp_path):
+def test_fallback_marker_is_written_when_the_smoke_test_fails(monkeypatch, tmp_path):
     flag_file = str(tmp_path / "cuda_installed.txt")
     monkeypatch.setattr(venv_manager, "CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(venv_manager, "CUDA_FLAG_FILE", flag_file)
