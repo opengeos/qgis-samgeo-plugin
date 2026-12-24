@@ -144,7 +144,7 @@ qgis
    - SAM1: ViT-H (default), ViT-L or ViT-B
 
    Smaller weights load faster and need less memory, at some cost in accuracy.
-3. Choose the backend (meta or transformers)
+3. Choose the backend (meta or transformers). When the `sam3` package does not work, as on macOS, SAM 3 is loaded with the transformers backend. Point prompts and SAM 3.1 need the meta backend
 4. Select the device (auto, cuda, or cpu)
 5. Set the confidence threshold (default: 0.5)
 6. Enable interactive mode if you want to use point/box prompts

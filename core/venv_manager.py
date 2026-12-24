@@ -183,13 +183,26 @@ def _read_deps_hash() -> Optional[str]:
 
 
 def _write_deps_hash():
-    """Write the current deps hash to the venv directory."""
+    """Write the current deps hash to the venv directory.
+
+    Raises:
+        OSError: If the file cannot be written.
+    """
+    os.makedirs(os.path.dirname(DEPS_HASH_FILE), exist_ok=True)
+    with open(DEPS_HASH_FILE, "w", encoding="utf-8") as f:
+        f.write(_compute_deps_hash())
+
+
+def _remove_deps_hash():
+    """Forget the last verified install, before packages are changed.
+
+    Raises:
+        OSError: If the file is still there, e.g. because it is locked.
+    """
     try:
-        os.makedirs(os.path.dirname(DEPS_HASH_FILE), exist_ok=True)
-        with open(DEPS_HASH_FILE, "w", encoding="utf-8") as f:
-            f.write(_compute_deps_hash())
-    except (OSError, IOError) as e:
-        _log(f"Failed to write deps hash: {e}", Qgis.MessageLevel.Warning)
+        os.remove(DEPS_HASH_FILE)
+    except FileNotFoundError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1742,7 +1755,10 @@ def _is_torch_related_verify_failure(message: str) -> bool:
 
 
 def _is_optional_install_package(package_name: str) -> bool:
-    """Return True if install failure for this package can be non-fatal.
+    """Return True if the plugin can work without this package.
+
+    ``sam3`` needs ``triton``, which is hard to install on Windows and has no
+    macOS wheels. The transformers backend works without both.
 
     Args:
         package_name: The package name.
@@ -1750,9 +1766,9 @@ def _is_optional_install_package(package_name: str) -> bool:
     Returns:
         True if the package is optional on this platform.
     """
-    if sys.platform == "win32" and package_name in ("sam3", "triton-windows"):
-        return True
-    return False
+    if sys.platform not in ("win32", "darwin"):
+        return False
+    return package_name in ("sam3", "triton-windows")
 
 
 def install_dependencies(
@@ -2528,10 +2544,7 @@ def verify_venv(
         cmd = [python_path, "-c", verify_code]
         pkg_timeout = _get_verification_timeout(package_name)
 
-        is_optional = sys.platform == "win32" and package_name in (
-            "sam3",
-            "triton-windows",
-        )
+        is_optional = _is_optional_install_package(package_name)
 
         try:
             result = subprocess.run(  # nosec B603
@@ -2707,6 +2720,8 @@ def _quick_check_packages(venv_dir: str = None) -> Tuple[bool, str]:
     for package_name, dir_name in package_markers.items():
         pkg_dir = os.path.join(site_packages, dir_name)
         if not os.path.exists(pkg_dir):
+            if _is_optional_install_package(package_name):
+                continue
             _log(
                 "Quick check: {} not found at {}".format(package_name, pkg_dir),
                 Qgis.MessageLevel.Warning,
@@ -2746,19 +2761,20 @@ def get_venv_status() -> Tuple[bool, str]:
     if is_present:
         stored_hash = _read_deps_hash()
         current_hash = _compute_deps_hash()
-        if stored_hash is not None and stored_hash != current_hash:
+        if stored_hash is None:
+            # The hash is only written after a successful verification.
+            _log(
+                "get_venv_status: the install was not completed",
+                Qgis.MessageLevel.Warning,
+            )
+            return False, "Dependencies were not installed completely"
+        if stored_hash != current_hash:
             _log(
                 "get_venv_status: deps hash mismatch "
                 "(stored={}, current={})".format(stored_hash, current_hash),
                 Qgis.MessageLevel.Warning,
             )
             return False, "Dependencies need updating"
-        if stored_hash is None:
-            _log(
-                "get_venv_status: no deps hash file, writing current hash",
-                Qgis.MessageLevel.Info,
-            )
-            _write_deps_hash()
         python_version = get_python_full_version()
         _log("get_venv_status: ready (quick check passed)", Qgis.MessageLevel.Success)
         return True, "Ready (Python {})".format(python_version)
@@ -2933,6 +2949,12 @@ def create_venv_and_install(
             return False, "Installation cancelled"
 
     # Step 3: Install dependencies (18-95%)
+    try:
+        _remove_deps_hash()
+    except OSError as e:
+        # A failed install would look ready with the old file in place.
+        return False, f"Could not remove {DEPS_HASH_FILE}: {e}"
+
     def deps_progress(percent, msg):
         if progress_callback:
             mapped = 18 + int((percent - 20) * 77 / 80)
@@ -2987,7 +3009,11 @@ def create_venv_and_install(
     if not is_valid:
         return False, f"Verification failed: {verify_msg}"
 
-    _write_deps_hash()
+    try:
+        _write_deps_hash()
+    except OSError as e:
+        # Without this file the install would look incomplete after a restart.
+        return False, f"Could not write {DEPS_HASH_FILE}: {e}"
 
     if cuda_enabled and not _cuda_fell_back and not _driver_too_old:
         _write_cuda_flag("cuda")
