@@ -7,6 +7,7 @@ and ignores a box that is not a list, ``masks`` is an array with several
 candidate masks for one object, and ``save_masks`` cannot write those.
 """
 
+import os
 import types
 from unittest.mock import MagicMock
 
@@ -61,7 +62,12 @@ class FakePromptModel:
         raise TypeError("save_masks needs masks from the automatic generator")
 
     def save_prediction(self, output, mask_multiplier=255, dtype="float32"):
+        if not output.endswith(".tif"):
+            raise TypeError("Cannot handle this data type")
         self.saved.append((output, mask_multiplier, dtype))
+        if os.path.isdir(os.path.dirname(output)):
+            with open(output, "w", encoding="utf-8") as f:
+                f.write("mask")
 
 
 class FakeSam3:
@@ -190,6 +196,21 @@ def test_prediction_is_saved(plugin, monkeypatch, label, unique, value):
     assert plugin.sam.saved == [("/data/out.tif", value, "uint8")]
     # The vector output looks the score up by raster value.
     assert plugin.sam.mask_scores == {value: 0.9}
+
+
+@pytest.mark.parametrize("name", ["out.tiff", "out.TIF"])
+def test_other_geotiff_suffixes(plugin, monkeypatch, tmp_path, name):
+    """samgeo writes a GeoTIFF only when the name ends in ``.tif``."""
+    load(plugin, monkeypatch, "SamGeo2 (SAM2)")
+    plugin.box_coords = [1.0, 2.0, 30.0, 40.0]
+    plugin.segment_by_box()
+    plugin.output_format_combo.currentText.return_value = "Raster (GeoTIFF)"
+    plugin.output_path_edit.text.return_value = str(tmp_path / name)
+
+    plugin.save_masks()
+
+    assert plugin.errors == []
+    assert os.listdir(tmp_path) == [name]
 
 
 def test_sam3_is_unchanged(plugin, monkeypatch):

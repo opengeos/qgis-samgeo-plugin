@@ -2332,7 +2332,11 @@ class SamGeoPlugin:
 
         # ``save_masks`` of SAM1 and SAM2 only takes automatic masks.
         value = 1 if unique else 255
-        self.sam.save_prediction(output, mask_multiplier=value, dtype="uint8")
+        # samgeo writes a GeoTIFF only for this exact suffix, not for .tiff.
+        geotiff = output if output.endswith(".tif") else f"{output}.tmp.tif"
+        self.sam.save_prediction(geotiff, mask_multiplier=value, dtype="uint8")
+        if geotiff != output:
+            os.replace(geotiff, output)
         # SAM1 does not record the score that goes with the raster value.
         self.sam.mask_scores = {value: float(max(self.sam.scores))}
 
