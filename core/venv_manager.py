@@ -183,13 +183,14 @@ def _read_deps_hash() -> Optional[str]:
 
 
 def _write_deps_hash():
-    """Write the current deps hash to the venv directory."""
-    try:
-        os.makedirs(os.path.dirname(DEPS_HASH_FILE), exist_ok=True)
-        with open(DEPS_HASH_FILE, "w", encoding="utf-8") as f:
-            f.write(_compute_deps_hash())
-    except (OSError, IOError) as e:
-        _log(f"Failed to write deps hash: {e}", Qgis.MessageLevel.Warning)
+    """Write the current deps hash to the venv directory.
+
+    Raises:
+        OSError: If the file cannot be written.
+    """
+    os.makedirs(os.path.dirname(DEPS_HASH_FILE), exist_ok=True)
+    with open(DEPS_HASH_FILE, "w", encoding="utf-8") as f:
+        f.write(_compute_deps_hash())
 
 
 def _remove_deps_hash():
@@ -3008,7 +3009,11 @@ def create_venv_and_install(
     if not is_valid:
         return False, f"Verification failed: {verify_msg}"
 
-    _write_deps_hash()
+    try:
+        _write_deps_hash()
+    except OSError as e:
+        # Without this file the install would look incomplete after a restart.
+        return False, f"Could not write {DEPS_HASH_FILE}: {e}"
 
     if cuda_enabled and not _cuda_fell_back and not _driver_too_old:
         _write_cuda_flag("cuda")

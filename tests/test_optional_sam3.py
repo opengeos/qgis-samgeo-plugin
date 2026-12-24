@@ -122,6 +122,21 @@ def test_install_stops_when_the_old_hash_stays(monkeypatch, venv):
     assert installs == []
 
 
+def test_install_fails_when_the_hash_cannot_be_written(monkeypatch, venv, tmp_path):
+    """Without the hash, the install would look incomplete after a restart."""
+    monkeypatch.setattr(
+        venv_manager, "install_dependencies", lambda **_kwargs: (True, "ok")
+    )
+    break_packages(monkeypatch)
+    hash_file = tmp_path / "no-folder" / "hash.txt"
+    (tmp_path / "no-folder").touch()
+    monkeypatch.setattr(venv_manager, "DEPS_HASH_FILE", str(hash_file))
+    monkeypatch.setattr(venv_manager, "_remove_deps_hash", lambda: None)
+    success, message = venv_manager.create_venv_and_install()
+    assert success is False
+    assert str(hash_file) in message
+
+
 @pytest.mark.parametrize(
     "backend, weights, meta_available, used",
     [
