@@ -31,6 +31,7 @@ class FakeSam3:
 
     n_tiles = 4
     failing_tile = None
+    after_tiles = staticmethod(lambda: None)
 
     def __init__(self):
         self.masks = None
@@ -52,6 +53,7 @@ class FakeSam3:
             except Exception as e:
                 print(f"Warning: Failed to process tile ({tile}, 0): {e}")
                 continue
+        self.after_tiles()
         with open(output, "w") as f:
             f.write("mask")
 
@@ -111,6 +113,9 @@ def test_runs_in_another_thread(app, plugin):
     assert not plugin.cancel_tiled_btn.isHidden()
     assert not plugin.tab_widget.isEnabled()
     assert plugin.text_status_label.text() == "Processing tile 1 of 4..."
+    # Another run may use the library at the same time.
+    assert tqdm is LIBRARY_TQDM
+    assert "print" not in globals()
 
     plugin.sam.hold.set()
     wait_until(app, lambda: plugin._tiled_worker is None)
@@ -123,9 +128,6 @@ def test_runs_in_another_thread(app, plugin):
     assert plugin.cancel_tiled_btn.isHidden()
     assert plugin.tab_widget.isEnabled()
     assert plugin.image_needs_reset
-    # The names in the library are back to normal.
-    assert tqdm is LIBRARY_TQDM
-    assert "print" not in globals()
 
 
 def test_cancel_stops_between_tiles(app, plugin):
@@ -154,6 +156,52 @@ def test_cancel_during_the_last_tile(app, plugin):
     wait_until(app, lambda: plugin._tiled_worker is None)
     assert not plugin.output.exists()
     assert plugin.text_status_label.text() == "Cancelled. Nothing was saved."
+
+
+@pytest.fixture
+def conversions(plugin, monkeypatch, tmp_path):
+    """Set the output to a vector file and collect the conversions to it."""
+    calls = []
+    common = types.SimpleNamespace(raster_to_vector=lambda *args: calls.append(args))
+    library = types.SimpleNamespace(common=common)
+    monkeypatch.setattr(_samgeo_lib, "get_samgeo", lambda: library)
+    monkeypatch.setattr(plugin, "_attach_mask_attributes", MagicMock())
+    plugin.output_format_combo.setCurrentText("Vector (GeoPackage)")
+    plugin.output_path_edit.setText(str(tmp_path / "out.gpkg"))
+    return calls
+
+
+def test_cancel_before_the_conversion(app, plugin, conversions):
+    plugin.sam.after_tiles = lambda: plugin._tiled_worker.cancel()
+    plugin.segment_by_text()
+    wait_until(app, lambda: plugin._tiled_worker is None)
+    assert conversions == []
+    assert plugin.text_status_label.text() == "Cancelled. Nothing was saved."
+
+
+def test_cancel_is_too_late_while_saving(app, plugin):
+    """The file is being written, so do not claim that nothing was saved."""
+    saving, go_on = threading.Event(), threading.Event()
+    plugin.sam.after_tiles = lambda: (saving.set(), go_on.wait(10))
+    plugin.segment_by_text()
+    wait_until(app, saving.is_set)
+    plugin.cancel_tiled()
+    assert "already being saved" in plugin.text_status_label.text()
+    go_on.set()
+    wait_until(app, lambda: plugin._tiled_worker is None)
+    assert plugin.output.exists()
+    assert plugin.text_status_label.text() == "Done. Saved to out.tif"
+
+
+def test_failed_preparation_is_shown(app, plugin, monkeypatch):
+    def fail(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(plugin, "_resolve_output_path", fail)
+    plugin.segment_by_text()
+    assert plugin.errors == ["Tiled segmentation failed: disk full"]
+    assert plugin._tiled_worker is None
+    assert plugin.tab_widget.isEnabled()
 
 
 def test_failed_tiles_are_reported(app, plugin):
@@ -235,6 +283,39 @@ def test_unload_during_a_run(app, plugin):
     assert worker.isFinished()
     assert sam.tiles == [0]
     plugin.sam = sam
+
+
+@pytest.mark.parametrize(
+    "format_text", ["Raster (GeoTIFF)", "Vector (Shapefile)"], ids=["tif", "shp"]
+)
+def test_unload_removes_the_temporary_output(app, plugin, monkeypatch, format_text):
+    library = types.SimpleNamespace(
+        common=types.SimpleNamespace(raster_to_vector=MagicMock())
+    )
+    monkeypatch.setattr(_samgeo_lib, "get_samgeo", lambda: library)
+    plugin.save_to_source_dir_check.setChecked(False)
+    plugin.output_path_edit.clear()
+    plugin.output_format_combo.setCurrentText(format_text)
+    sam = plugin.sam
+    sam.hold.clear()
+    plugin.segment_by_text()
+    wait_until(app, lambda: sam.tiles == [0])
+    output = plugin._tiled_job["output_path"]
+    created = os.path.dirname(output) if output.endswith(".shp") else output
+    assert os.path.exists(created)
+    threading.Timer(0.05, sam.hold.set).start()
+    plugin.unload()
+    assert not os.path.exists(created)
+    plugin.sam = sam
+
+
+def test_finished_worker_is_not_kept(app):
+    worker = tsw.TiledSegmentationWorker(FakeSam3(), "in.tif", 100, os.devnull)
+    worker.start()
+    assert worker.wait(10000)
+    app.processEvents()
+    worker.keep_until_finished()
+    assert tsw._unfinished == set()
 
 
 def test_unload_during_a_long_tile(app, plugin, monkeypatch):

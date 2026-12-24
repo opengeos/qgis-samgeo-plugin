@@ -6,8 +6,10 @@ responsive. Nothing in here uses the QGIS API.
 """
 
 import os
+import shutil
 import tempfile
-from contextlib import contextmanager
+import threading
+import types
 
 from qgis.PyQt.QtCore import QThread, pyqtSignal
 
@@ -35,7 +37,16 @@ class TiledSegmentationWorker(QThread):
     status = pyqtSignal(str)
     progress = pyqtSignal(int, int)
 
-    def __init__(self, sam, source, scale, output, to_vector=None, **tile_options):
+    def __init__(
+        self,
+        sam,
+        source,
+        scale,
+        output,
+        to_vector=None,
+        temp_output=False,
+        **tile_options,
+    ):
         """Initialize the worker.
 
         Args:
@@ -45,6 +56,8 @@ class TiledSegmentationWorker(QThread):
             output: Path of the file to write.
             to_vector: ``raster_to_vector`` function of samgeo when ``output``
                 is a vector file, or None to write a raster.
+            temp_output: Whether ``output`` is a temporary file, which is
+                removed if the run does not finish.
             **tile_options: Passed on to ``generate_masks_tiled``.
         """
         super().__init__()
@@ -53,8 +66,11 @@ class TiledSegmentationWorker(QThread):
         self._scale = scale
         self._output = output
         self._to_vector = to_vector
+        self._temp_output = temp_output
         self._tile_options = tile_options
         self._cancel_requested = False
+        self._saving = False
+        self._lock = threading.Lock()
 
         self.error = None
         self.cancelled = False
@@ -63,8 +79,15 @@ class TiledSegmentationWorker(QThread):
         self.num_objects = None
 
     def cancel(self):
-        """Ask the run to stop after the current tile."""
-        self._cancel_requested = True
+        """Ask the run to stop after the current tile.
+
+        Returns:
+            False if it is too late because the result is being saved.
+        """
+        with self._lock:
+            if not self._saving:
+                self._cancel_requested = True
+            return self._cancel_requested
 
     def keep_until_finished(self):
         """Hold a reference to the running thread until it has finished.
@@ -74,6 +97,9 @@ class TiledSegmentationWorker(QThread):
         """
         _unfinished.add(self)
         self.finished.connect(lambda: _unfinished.discard(self))
+        # It may have finished just before the signal was connected.
+        if self.isFinished():
+            _unfinished.discard(self)
 
     def run(self):
         """Run the segmentation."""
@@ -92,6 +118,18 @@ class TiledSegmentationWorker(QThread):
                     os.remove(path)
                 except OSError:
                     pass
+            if self._temp_output and (self.cancelled or self.error):
+                self._remove_output()
+
+    def _remove_output(self):
+        """Remove the temporary output, for a shapefile with its folder."""
+        if self._output.endswith(".shp"):
+            shutil.rmtree(os.path.dirname(self._output), ignore_errors=True)
+        elif os.path.exists(self._output):
+            try:
+                os.remove(self._output)
+            except OSError:
+                pass
 
     def _segment(self, temp_files):
         """Do the work of :meth:`run`.
@@ -110,13 +148,13 @@ class TiledSegmentationWorker(QThread):
         self.status.emit("Processing tiles...")
         self.tiles_started = True
         log = []
-        with self._follow_tiles(log):
-            self._sam.generate_masks_tiled(
-                source=source, output=raster, verbose=True, **self._tile_options
-            )
+        self._generate_masks_tiled(
+            log, source=source, output=raster, verbose=True, **self._tile_options
+        )
         self.failures = failed_tile_messages("\n".join(log))
 
         if self._to_vector:
+            self._start_saving()
             self.status.emit("Converting masks to polygons...")
             self._to_vector(raster, self._output)
         elif self._tile_options.get("unique"):
@@ -130,16 +168,22 @@ class TiledSegmentationWorker(QThread):
         if self._cancel_requested:
             raise TilesCancelled()
 
-    @contextmanager
-    def _follow_tiles(self, log):
-        """Get the progress and messages of ``generate_masks_tiled``.
+    def _start_saving(self):
+        """Refuse to cancel from now on, since the output is written next."""
+        with self._lock:
+            self._stop_if_cancelled()
+            self._saving = True
+
+    def _generate_masks_tiled(self, log, **options):
+        """Run ``generate_masks_tiled`` and follow its progress and messages.
 
         It has no callback. It loops over the tiles with ``tqdm`` and prints
-        which tiles failed, so both names are replaced in its module for the
-        run. ``sys.stdout`` stays alone, since other threads use it too.
+        which tiles failed, so a copy of the function runs with its own version
+        of both names. The samgeo module itself stays as it is.
 
         Args:
             log: List that receives the printed lines.
+            **options: Passed on to ``generate_masks_tiled``.
         """
 
         def tiles(iterable, **_kwargs):
@@ -148,22 +192,25 @@ class TiledSegmentationWorker(QThread):
                 self._stop_if_cancelled()
                 self.progress.emit(index, total)
                 yield tile
-            self._stop_if_cancelled()
+            if self._to_vector:
+                self._stop_if_cancelled()
+            else:
+                self._start_saving()
             self.progress.emit(total, total)
 
         def add_line(*args, **_kwargs):
             log.append(" ".join(str(arg) for arg in args))
 
-        names = type(self._sam).generate_masks_tiled.__globals__
-        replaced = {"tqdm": tiles, "print": add_line}
-        original = {name: names[name] for name in replaced if name in names}
-        names.update(replaced)
-        try:
-            yield
-        finally:
-            for name in replaced:
-                del names[name]
-            names.update(original)
+        method = type(self._sam).generate_masks_tiled
+        run = types.FunctionType(
+            method.__code__,
+            {**method.__globals__, "tqdm": tiles, "print": add_line},
+            method.__name__,
+            method.__defaults__,
+            method.__closure__,
+        )
+        run.__kwdefaults__ = method.__kwdefaults__
+        run(self._sam, **options)
 
     def _resample(self, output):
         """Write a copy of the source at the processing scale.

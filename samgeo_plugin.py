@@ -1445,43 +1445,21 @@ class SamGeoPlugin:
                 return
 
         try:
-            from ._samgeo_lib import get_samgeo
-        except ImportError:
-            from _samgeo_lib import get_samgeo
-        from .workers.tiled_segmentation_worker import TiledSegmentationWorker
-
-        format_text = self.output_format_combo.currentText()
-        is_raster = "Raster" in format_text
-        output_path, use_temp_file = self._resolve_output_path(
-            format_text, source, PROMPT_TEXT
-        )
-        self._tiled_job = {
-            "source": source,
-            "output_path": output_path,
-            "use_temp_file": use_temp_file,
-            "is_raster": is_raster,
-            "image_was_set": self.current_image_path is not None,
-            "summary": [
-                "Tiled Text Segmentation Results:",
-                f"Prompt: {prompt}",
-                f"Image: {os.path.basename(source)}",
-                f"Tile size: {tile_size}, overlap: {overlap}, scale: {scale}%",
-            ]
-            + ([f"Tiles: {n_tiles}"] if n_tiles is not None else []),
-        }
-        worker = TiledSegmentationWorker(
-            self.sam,
-            source,
-            scale,
-            output_path,
-            to_vector=None if is_raster else get_samgeo().common.raster_to_vector,
-            prompt=prompt,
-            tile_size=tile_size,
-            overlap=overlap,
-            min_size=self.min_size_spin.value(),
-            max_size=self.max_size_spin.value() or None,
-            unique=self.unique_check.isChecked(),
-        )
+            worker, job = self._prepare_tiled_run(
+                source, scale, prompt=prompt, tile_size=tile_size, overlap=overlap
+            )
+        except Exception as e:
+            self.show_error(f"Tiled segmentation failed: {str(e)}")
+            return
+        job["summary"] = [
+            "Tiled Text Segmentation Results:",
+            f"Prompt: {prompt}",
+            f"Image: {os.path.basename(source)}",
+            f"Tile size: {tile_size}, overlap: {overlap}, scale: {scale}%",
+        ]
+        if n_tiles is not None:
+            job["summary"].append(f"Tiles: {n_tiles}")
+        self._tiled_job = job
         worker.status.connect(self._on_tiled_status)
         worker.progress.connect(self._on_tiled_progress)
         worker.finished.connect(self._on_tiled_finished)
@@ -1490,6 +1468,49 @@ class SamGeoPlugin:
         self._set_tiled_running(True)
         self._on_tiled_status("Starting...")
         worker.start()
+
+    def _prepare_tiled_run(self, source, scale, **tile_options):
+        """Create the worker for a tiled run with the Output tab settings.
+
+        Args:
+            source: Path of the source GeoTIFF.
+            scale: Processing scale in percent.
+            **tile_options: Prompt and tile settings.
+
+        Returns:
+            The worker and a dict with what is needed to show its result.
+        """
+        try:
+            from ._samgeo_lib import get_samgeo
+        except ImportError:
+            from _samgeo_lib import get_samgeo
+        from .workers.tiled_segmentation_worker import TiledSegmentationWorker
+
+        format_text = self.output_format_combo.currentText()
+        is_raster = "Raster" in format_text
+        to_vector = None if is_raster else get_samgeo().common.raster_to_vector
+        output_path, use_temp_file = self._resolve_output_path(
+            format_text, source, PROMPT_TEXT
+        )
+        worker = TiledSegmentationWorker(
+            self.sam,
+            source,
+            scale,
+            output_path,
+            to_vector=to_vector,
+            temp_output=use_temp_file,
+            min_size=self.min_size_spin.value(),
+            max_size=self.max_size_spin.value() or None,
+            unique=self.unique_check.isChecked(),
+            **tile_options,
+        )
+        return worker, {
+            "source": source,
+            "output_path": output_path,
+            "use_temp_file": use_temp_file,
+            "is_raster": is_raster,
+            "image_was_set": self.current_image_path is not None,
+        }
 
     def _confirm_tiles(self, n_tiles):
         """Ask whether to start a run with many tiles.
@@ -1527,9 +1548,11 @@ class SamGeoPlugin:
     def cancel_tiled(self):
         """Stop the tiled segmentation after the current tile."""
         if self._tiled_worker is not None:
-            self._tiled_worker.cancel()
             self.cancel_tiled_btn.setEnabled(False)
-            self._on_tiled_status("Cancelling after the current tile...")
+            if self._tiled_worker.cancel():
+                self._on_tiled_status("Cancelling after the current tile...")
+            else:
+                self._on_tiled_status("The masks are already being saved...")
 
     def _on_tiled_status(self, message):
         """Show what the tiled segmentation is doing.
@@ -1569,11 +1592,8 @@ class SamGeoPlugin:
             self.image_status.setStyleSheet("color: orange;")
 
         try:
-            if worker.cancelled or worker.error:
-                if worker.tiles_started:
-                    self._clear_mask_result()
-                if job["use_temp_file"] and os.path.exists(job["output_path"]):
-                    os.remove(job["output_path"])
+            if (worker.cancelled or worker.error) and worker.tiles_started:
+                self._clear_mask_result()
             if worker.cancelled:
                 self._on_tiled_status("Cancelled. Nothing was saved.")
                 self.log_message("Tiled text segmentation cancelled.")
