@@ -193,13 +193,15 @@ def _write_deps_hash():
 
 
 def _remove_deps_hash():
-    """Forget the last verified install, before packages are changed."""
+    """Forget the last verified install, before packages are changed.
+
+    Raises:
+        OSError: If the file is still there, e.g. because it is locked.
+    """
     try:
         os.remove(DEPS_HASH_FILE)
     except FileNotFoundError:
         pass
-    except OSError as e:
-        _log(f"Failed to remove deps hash: {e}", Qgis.MessageLevel.Warning)
 
 
 # ---------------------------------------------------------------------------
@@ -2946,7 +2948,11 @@ def create_venv_and_install(
             return False, "Installation cancelled"
 
     # Step 3: Install dependencies (18-95%)
-    _remove_deps_hash()
+    try:
+        _remove_deps_hash()
+    except OSError as e:
+        # A failed install would look ready with the old file in place.
+        return False, f"Could not remove {DEPS_HASH_FILE}: {e}"
 
     def deps_progress(percent, msg):
         if progress_callback:

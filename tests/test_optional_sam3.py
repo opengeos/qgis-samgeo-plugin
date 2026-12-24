@@ -98,6 +98,30 @@ def test_failed_verification_is_not_ready(monkeypatch, venv):
     assert venv_manager.get_venv_status()[0] is True
 
 
+def test_install_stops_when_the_old_hash_stays(monkeypatch, venv):
+    """With the old hash in place, a failed install would look ready."""
+    installs = []
+    monkeypatch.setattr(
+        venv_manager,
+        "install_dependencies",
+        lambda **_kwargs: installs.append(1) or (True, "ok"),
+    )
+    venv_manager._write_deps_hash()
+
+    remove = os.remove
+
+    def remove_others(path):
+        if path == venv_manager.DEPS_HASH_FILE:
+            raise PermissionError("in use")
+        remove(path)
+
+    monkeypatch.setattr(os, "remove", remove_others)
+    success, message = venv_manager.create_venv_and_install()
+    assert success is False
+    assert "in use" in message
+    assert installs == []
+
+
 @pytest.mark.parametrize(
     "backend, weights, meta_available, used",
     [

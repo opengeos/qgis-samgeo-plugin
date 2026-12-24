@@ -1145,7 +1145,8 @@ class SamGeoPlugin:
                     self.backend_combo.setCurrentText(backend)
                     self.log_message(
                         "The meta backend is not available; "
-                        "using the transformers backend instead.",
+                        "using the transformers backend instead. "
+                        "It has no point prompts.",
                         level=Qgis.MessageLevel.Warning,
                     )
                 self.sam = samgeo.SamGeo3(
