@@ -1,0 +1,189 @@
+"""Background worker thread for tiled text segmentation.
+
+Resamples the image if needed, runs ``SamGeo3.generate_masks_tiled`` and
+converts the result to vectors, all in a separate thread to keep the QGIS UI
+responsive. Nothing in here uses the QGIS API.
+"""
+
+import os
+import tempfile
+from contextlib import contextmanager
+
+from qgis.PyQt.QtCore import QThread, pyqtSignal
+
+from ..plugin_utils import failed_tile_messages
+
+
+class TilesCancelled(Exception):
+    """Raised between two tiles after the user has cancelled the run."""
+
+
+class TiledSegmentationWorker(QThread):
+    """Worker thread that segments a large GeoTIFF tile by tile.
+
+    When the inherited ``finished`` signal arrives, ``error``, ``cancelled``,
+    ``tiles_started``, ``failures`` and ``num_objects`` hold the outcome.
+
+    Signals:
+        status(str): Emitted with a message when a new step starts.
+        progress(int, int): Emitted with (finished tiles, all tiles).
+    """
+
+    status = pyqtSignal(str)
+    progress = pyqtSignal(int, int)
+
+    def __init__(self, sam, source, scale, output, to_vector=None, **tile_options):
+        """Initialize the worker.
+
+        Args:
+            sam: The loaded ``SamGeo3`` model.
+            source: Path of the source GeoTIFF.
+            scale: Processing scale in percent of the native resolution.
+            output: Path of the file to write.
+            to_vector: ``raster_to_vector`` function of samgeo when ``output``
+                is a vector file, or None to write a raster.
+            **tile_options: Passed on to ``generate_masks_tiled``.
+        """
+        super().__init__()
+        self._sam = sam
+        self._source = source
+        self._scale = scale
+        self._output = output
+        self._to_vector = to_vector
+        self._tile_options = tile_options
+        self._cancel_requested = False
+
+        self.error = None
+        self.cancelled = False
+        self.tiles_started = False
+        self.failures = []
+        self.num_objects = None
+
+    def cancel(self):
+        """Ask the run to stop after the current tile."""
+        self._cancel_requested = True
+
+    def run(self):
+        """Run the segmentation."""
+        temp_files = []
+        try:
+            self._segment(temp_files)
+        except Exception as e:
+            # A cancelled GDAL resampling raises its own error.
+            if self._cancel_requested:
+                self.cancelled = True
+            else:
+                self.error = str(e) or type(e).__name__
+        finally:
+            for path in temp_files:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    def _segment(self, temp_files):
+        """Do the work of :meth:`run`.
+
+        Args:
+            temp_files: List that receives the files to remove afterwards.
+        """
+        source = self._source
+        if self._scale != 100:
+            self.status.emit(f"Resampling image to {self._scale}%...")
+            source = _temp_tif(temp_files)
+            self._resample(source)
+
+        raster = _temp_tif(temp_files) if self._to_vector else self._output
+        self._stop_if_cancelled()
+        self.status.emit("Processing tiles...")
+        self.tiles_started = True
+        log = []
+        with self._follow_tiles(log):
+            self._sam.generate_masks_tiled(
+                source=source, output=raster, verbose=True, **self._tile_options
+            )
+        self.failures = failed_tile_messages("\n".join(log))
+
+        if self._to_vector:
+            self.status.emit("Converting masks to polygons...")
+            self._to_vector(raster, self._output)
+        elif self._tile_options.get("unique"):
+            objects = getattr(self._sam, "objects", None)
+            if objects is not None:
+                import numpy as np
+
+                self.num_objects = int(np.count_nonzero(np.unique(objects)))
+
+    def _stop_if_cancelled(self):
+        if self._cancel_requested:
+            raise TilesCancelled()
+
+    @contextmanager
+    def _follow_tiles(self, log):
+        """Get the progress and messages of ``generate_masks_tiled``.
+
+        It has no callback. It loops over the tiles with ``tqdm`` and prints
+        which tiles failed, so both names are replaced in its module for the
+        run. ``sys.stdout`` stays alone, since other threads use it too.
+
+        Args:
+            log: List that receives the printed lines.
+        """
+
+        def tiles(iterable, **_kwargs):
+            total = len(iterable)
+            for index, tile in enumerate(iterable):
+                self._stop_if_cancelled()
+                self.progress.emit(index, total)
+                yield tile
+            self._stop_if_cancelled()
+            self.progress.emit(total, total)
+
+        def add_line(*args, **_kwargs):
+            log.append(" ".join(str(arg) for arg in args))
+
+        names = type(self._sam).generate_masks_tiled.__globals__
+        replaced = {"tqdm": tiles, "print": add_line}
+        original = {name: names[name] for name in replaced if name in names}
+        names.update(replaced)
+        try:
+            yield
+        finally:
+            for name in replaced:
+                del names[name]
+            names.update(original)
+
+    def _resample(self, output):
+        """Write a copy of the source at the processing scale.
+
+        Args:
+            output: Path of the GeoTIFF to write.
+        """
+        from osgeo import gdal
+
+        options = dict(
+            format="GTiff",
+            widthPct=self._scale,
+            heightPct=self._scale,
+            resampleAlg="average" if self._scale < 100 else "bilinear",
+            creationOptions=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=IF_SAFER"],
+            callback=lambda *_args: int(not self._cancel_requested),
+        )
+        # Raise GDAL errors as exceptions locally without changing the
+        # process-wide setting that QGIS and other plugins rely on.
+        if hasattr(gdal, "ExceptionMgr"):
+            with gdal.ExceptionMgr(useExceptions=True):
+                dataset = gdal.Translate(output, self._source, **options)
+        else:
+            dataset = gdal.Translate(output, self._source, **options)
+        if dataset is None:
+            raise RuntimeError(f"Could not resample {self._source} to {self._scale}%.")
+        dataset = None  # Close and flush to disk.
+
+
+def _temp_tif(temp_files):
+    """Create an empty temporary ``.tif`` file and add it to ``temp_files``."""
+    handle, path = tempfile.mkstemp(suffix=".tif")
+    os.close(handle)
+    temp_files.append(path)
+    return path

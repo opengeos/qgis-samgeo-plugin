@@ -257,6 +257,8 @@ def default_output_path(source_path, prompt_type, extension, ensure_unique=True)
 # Tiled text segmentation limits (pixels / percent).
 TILE_SIZE_DEFAULT = 1024
 TILE_OVERLAP_DEFAULT = 128
+# Ask before a run with more tiles than this.
+TILE_COUNT_WARNING = 100
 SCALE_MIN = 10
 SCALE_MAX = 200
 

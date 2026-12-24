@@ -54,10 +54,10 @@ from .plugin_utils import (
     SCALE_MAX,
     SCALE_MIN,
     SOURCE_FIELD,
+    TILE_COUNT_WARNING,
     TILE_OVERLAP_DEFAULT,
     TILE_SIZE_DEFAULT,
     default_output_path,
-    failed_tile_messages,
     is_geotiff,
     mask_attributes,
     model_constructor_kwargs,
@@ -110,6 +110,9 @@ class SamGeoPlugin:
         self.mask_source_path = None
         # Set when tiled mode replaced the model's image with its last tile
         self.image_needs_reset = False
+        # Running tiled segmentation and the settings its results need
+        self._tiled_worker = None
+        self._tiled_job = None
 
         # Point and box prompts
         self.point_coords = []
@@ -310,6 +313,19 @@ class SamGeoPlugin:
         if self.dock_widget is not None:
             self.iface.removeDockWidget(self.dock_widget)
 
+        # Stop a running tiled segmentation. A tile cannot be interrupted, so
+        # keep the thread object alive if the current one takes longer.
+        worker = self._tiled_worker
+        if worker is not None:
+            self._tiled_worker = None
+            worker.status.disconnect(self._on_tiled_status)
+            worker.progress.disconnect(self._on_tiled_progress)
+            worker.finished.disconnect(self._on_tiled_finished)
+            worker.cancel()
+            if not worker.wait(5000):
+                worker.setParent(QCoreApplication.instance())
+                worker.finished.connect(worker.deleteLater)
+
         # Clean up deps installer
         if self._deps_install_worker is not None:
             if self._deps_install_worker.isRunning():
@@ -485,6 +501,7 @@ class SamGeoPlugin:
 
         # Tab widget for different modes
         tab_widget = QTabWidget()
+        self.tab_widget = tab_widget
 
         # === Model Settings Tab ===
         model_tab = QWidget()
@@ -1006,9 +1023,16 @@ class SamGeoPlugin:
         main_layout.addWidget(tab_widget)
 
         # Progress bar
+        progress_row = QHBoxLayout()
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
-        main_layout.addWidget(self.progress_bar)
+        progress_row.addWidget(self.progress_bar)
+
+        self.cancel_tiled_btn = QPushButton("Cancel")
+        self.cancel_tiled_btn.setVisible(False)
+        self.cancel_tiled_btn.clicked.connect(self.cancel_tiled)
+        progress_row.addWidget(self.cancel_tiled_btn)
+        main_layout.addLayout(progress_row)
 
         dock.setWidget(main_widget)
         return dock
@@ -1369,54 +1393,17 @@ class SamGeoPlugin:
             return file_path
         return None
 
-    def _resample_for_tiling(self, source, scale):
-        """Write a resampled GeoTIFF copy of the source at a processing scale.
-
-        Args:
-            source: Path of the source GeoTIFF.
-            scale: Processing scale in percent of the native resolution.
-
-        Returns:
-            The path of the temporary resampled GeoTIFF.
-        """
-        import tempfile
-
-        from osgeo import gdal
-
-        temp_file = tempfile.NamedTemporaryFile(suffix=".tif", delete=False)
-        output = temp_file.name
-        temp_file.close()
-        options = dict(
-            format="GTiff",
-            widthPct=scale,
-            heightPct=scale,
-            resampleAlg="average" if scale < 100 else "bilinear",
-            creationOptions=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=IF_SAFER"],
-        )
-        # Raise GDAL errors as exceptions locally without changing the
-        # process-wide setting that QGIS and other plugins rely on.
-        try:
-            if hasattr(gdal, "ExceptionMgr"):
-                with gdal.ExceptionMgr(useExceptions=True):
-                    dataset = gdal.Translate(output, source, **options)
-            else:
-                dataset = gdal.Translate(output, source, **options)
-            if dataset is None:
-                raise RuntimeError(f"Could not resample {source} to {scale}%.")
-            dataset = None  # Close and flush to disk.
-        except Exception:
-            if os.path.exists(output):
-                os.remove(output)
-            raise
-        return output
-
     def segment_by_text_tiled(self):
         """Segment a large GeoTIFF with the text prompt, tile by tile.
 
         Uses ``SamGeo3.generate_masks_tiled``, which writes the merged mask
         raster directly, so the result is saved right away with the Output
-        tab settings instead of being kept for **Save Masks**.
+        tab settings instead of being kept for **Save Masks**. The work runs in
+        a separate thread; :meth:`_on_tiled_finished` shows the result.
         """
+        if self._tiled_worker is not None:
+            return
+
         if not hasattr(self.sam, "generate_masks_tiled"):
             self.show_error(
                 "Tiled mode requires the SamGeo3 (SAM3) model and "
@@ -1448,165 +1435,203 @@ class SamGeoPlugin:
             self.show_error(error)
             return
 
-        import tempfile
-
-        min_size = self.min_size_spin.value()
-        max_size = self.max_size_spin.value() or None
-        format_text = self.output_format_combo.currentText()
-        unique = self.unique_check.isChecked()
-        is_raster = "Raster" in format_text
-        image_was_set = self.current_image_path is not None
-        tiles_started = False
-        temp_files = []
+        n_tiles = None
+        source_layer = QgsRasterLayer(source, "samgeo_tiled_source")
+        if source_layer.isValid():
+            width, height = scaled_size(
+                source_layer.width(), source_layer.height(), scale
+            )
+            n_tiles = tile_count(width, height, tile_size, overlap)
+            if n_tiles > TILE_COUNT_WARNING and not self._confirm_tiles(n_tiles):
+                return
 
         try:
-            self.progress_bar.setVisible(True)
-            self.progress_bar.setRange(0, 0)
-            self.text_status_label.setText("Processing tiles...")
-            self.text_status_label.setStyleSheet("color: orange;")
-            QCoreApplication.processEvents()
+            from ._samgeo_lib import get_samgeo
+        except ImportError:
+            from _samgeo_lib import get_samgeo
+        from .workers.tiled_segmentation_worker import TiledSegmentationWorker
 
-            work_source = source
-            n_tiles = None
-            source_layer = QgsRasterLayer(source, "samgeo_tiled_source")
-            if source_layer.isValid():
-                width, height = scaled_size(
-                    source_layer.width(), source_layer.height(), scale
-                )
-                n_tiles = tile_count(width, height, tile_size, overlap)
-            if scale != 100:
-                self.text_status_label.setText(f"Resampling image to {scale}%...")
-                QCoreApplication.processEvents()
-                work_source = self._resample_for_tiling(source, scale)
-                temp_files.append(work_source)
-
-            if n_tiles is not None:
-                self.text_status_label.setText(f"Processing {n_tiles} tile(s)...")
-                QCoreApplication.processEvents()
-
-            output_path, use_temp_file = self._resolve_output_path(
-                format_text, source, PROMPT_TEXT
-            )
-            if is_raster:
-                raster_path = output_path
-            else:
-                temp_file = tempfile.NamedTemporaryFile(suffix=".tif", delete=False)
-                raster_path = temp_file.name
-                temp_file.close()
-                temp_files.append(raster_path)
-
-            tiles_started = True
-            # generate_masks_tiled skips tiles that raise and only reports
-            # them in its verbose output, so capture that output (it also
-            # keeps tqdm off QGIS's stderr) and look for failed tiles.
-            import contextlib
-            import io
-
-            log = io.StringIO()
-            with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-                self.sam.generate_masks_tiled(
-                    source=work_source,
-                    prompt=prompt,
-                    output=raster_path,
-                    tile_size=tile_size,
-                    overlap=overlap,
-                    min_size=min_size,
-                    max_size=max_size,
-                    unique=unique,
-                    verbose=True,
-                )
-            failures = failed_tile_messages(log.getvalue())
-            for message in failures:
-                self.log_message(message, level=Qgis.MessageLevel.Warning)
-            self.last_prompt_type = PROMPT_TEXT
-            self.mask_source_path = source
-
-            if not is_raster:
-                try:
-                    from ._samgeo_lib import get_samgeo
-                except ImportError:
-                    from _samgeo_lib import get_samgeo
-
-                get_samgeo().common.raster_to_vector(raster_path, output_path)
-                # Tiled masks have no per-mask scores.
-                self._attach_mask_attributes(output_path, None, source)
-                result_layer = QgsVectorLayer(
-                    output_path,
-                    "samgeo_masks" if use_temp_file else os.path.basename(output_path),
-                    "ogr",
-                )
-                num_objects = (
-                    result_layer.featureCount() if result_layer.isValid() else 0
-                )
-            else:
-                result_layer = QgsRasterLayer(
-                    output_path,
-                    "samgeo_masks" if use_temp_file else os.path.basename(output_path),
-                )
-                objects = getattr(self.sam, "objects", None)
-                num_objects = None
-                if objects is not None and unique:
-                    import numpy as np
-
-                    num_objects = int(np.count_nonzero(np.unique(objects)))
-
-            if self.add_to_map_check.isChecked() and result_layer.isValid():
-                QgsProject.instance().addMapLayer(result_layer)
-
-            found = "unknown" if num_objects is None else num_objects
-            lines = [
+        format_text = self.output_format_combo.currentText()
+        is_raster = "Raster" in format_text
+        output_path, use_temp_file = self._resolve_output_path(
+            format_text, source, PROMPT_TEXT
+        )
+        self._tiled_job = {
+            "source": source,
+            "output_path": output_path,
+            "use_temp_file": use_temp_file,
+            "is_raster": is_raster,
+            "image_was_set": self.current_image_path is not None,
+            "summary": [
                 "Tiled Text Segmentation Results:",
                 f"Prompt: {prompt}",
                 f"Image: {os.path.basename(source)}",
                 f"Tile size: {tile_size}, overlap: {overlap}, scale: {scale}%",
             ]
-            if n_tiles is not None:
-                lines.append(f"Tiles: {n_tiles}")
-            if failures:
-                lines.append(
-                    f"Failed tiles: {len(failures)} (skipped; see the SamGeo log)"
-                )
-            if not is_raster:
-                lines.append(f"Polygons: {found}")
-            else:
-                lines.append(f"Objects found: {found}")
-            lines.append(f"Saved to: {output_path}")
-            self.results_text.setText("\n".join(lines) + "\n")
+            + ([f"Tiles: {n_tiles}"] if n_tiles is not None else []),
+        }
+        worker = TiledSegmentationWorker(
+            self.sam,
+            source,
+            scale,
+            output_path,
+            to_vector=None if is_raster else get_samgeo().common.raster_to_vector,
+            prompt=prompt,
+            tile_size=tile_size,
+            overlap=overlap,
+            min_size=self.min_size_spin.value(),
+            max_size=self.max_size_spin.value() or None,
+            unique=self.unique_check.isChecked(),
+        )
+        worker.status.connect(self._on_tiled_status)
+        worker.progress.connect(self._on_tiled_progress)
+        worker.finished.connect(self._on_tiled_finished)
+        self._tiled_worker = worker
 
-            if failures:
-                self.text_status_label.setText(
-                    f"Incomplete: {len(failures)} tile(s) failed. Saved to "
-                    f"{os.path.basename(output_path)}"
-                )
-                self.text_status_label.setStyleSheet("color: orange;")
-            else:
-                self.text_status_label.setText(
-                    f"Done. Saved to {os.path.basename(output_path)}"
-                )
-                self.text_status_label.setStyleSheet("color: green;")
-            self.log_message(f"Tiled text segmentation saved to: {output_path}")
+        self._set_tiled_running(True)
+        self._on_tiled_status("Starting...")
+        worker.start()
 
+    def _confirm_tiles(self, n_tiles):
+        """Ask whether to start a run with many tiles.
+
+        Args:
+            n_tiles: The number of tiles.
+
+        Returns:
+            True if the user wants to go on.
+        """
+        answer = QMessageBox.question(
+            self.iface.mainWindow(),
+            "Tiled Segmentation",
+            f"The image will be processed in {n_tiles} tiles, which can take a "
+            "long time. A larger tile size or a lower processing scale needs "
+            "fewer tiles.\n\nStart anyway?",
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _set_tiled_running(self, running):
+        """Show the progress row and lock the other controls during a run.
+
+        The model works on the tiles in another thread, so nothing else may
+        use it until the run is over.
+
+        Args:
+            running: Whether a tiled run is active.
+        """
+        self.tab_widget.setEnabled(not running)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(running)
+        self.cancel_tiled_btn.setEnabled(running)
+        self.cancel_tiled_btn.setVisible(running)
+
+    def cancel_tiled(self):
+        """Stop the tiled segmentation after the current tile."""
+        if self._tiled_worker is not None:
+            self._tiled_worker.cancel()
+            self.cancel_tiled_btn.setEnabled(False)
+            self._on_tiled_status("Cancelling after the current tile...")
+
+    def _on_tiled_status(self, message):
+        """Show what the tiled segmentation is doing.
+
+        Args:
+            message: Status message.
+        """
+        self.text_status_label.setText(message)
+        self.text_status_label.setStyleSheet("color: orange;")
+
+    def _on_tiled_progress(self, done, total):
+        """Show how many tiles are finished.
+
+        Args:
+            done: Number of finished tiles.
+            total: Number of all tiles.
+        """
+        self.progress_bar.setRange(0, total)
+        self.progress_bar.setValue(done)
+        if done < total and self.cancel_tiled_btn.isEnabled():
+            self._on_tiled_status(f"Processing tile {done + 1} of {total}...")
+
+    def _on_tiled_finished(self):
+        """Show the result of the tiled segmentation."""
+        worker, job = self._tiled_worker, self._tiled_job
+        if worker is None:
+            return
+        worker.wait()
+        self._tiled_worker = self._tiled_job = None
+        self._set_tiled_running(False)
+
+        # generate_masks_tiled replaces the model's image with the last
+        # tile, so point/box prompts need the image to be set again.
+        if job["image_was_set"] and worker.tiles_started:
+            self.image_needs_reset = True
+            self.image_status.setText("Image: set it again (tiled mode replaced it)")
+            self.image_status.setStyleSheet("color: orange;")
+
+        try:
+            if worker.cancelled or worker.error:
+                if worker.tiles_started:
+                    self._clear_mask_result()
+                if job["use_temp_file"] and os.path.exists(job["output_path"]):
+                    os.remove(job["output_path"])
+            if worker.cancelled:
+                self._on_tiled_status("Cancelled. Nothing was saved.")
+                self.log_message("Tiled text segmentation cancelled.")
+            elif worker.error:
+                raise RuntimeError(worker.error)
+            else:
+                self._show_tiled_result(worker, job)
         except Exception as e:
             self.text_status_label.setText("Segmentation failed!")
             self.text_status_label.setStyleSheet("color: red;")
             self.show_error(f"Tiled segmentation failed: {str(e)}")
 
-        finally:
-            for path in temp_files:
-                try:
-                    if os.path.exists(path):
-                        os.remove(path)
-                except OSError:
-                    pass
-            # generate_masks_tiled replaces the model's image with the last
-            # tile, so point/box prompts need the image to be set again.
-            if image_was_set and tiles_started:
-                self.image_needs_reset = True
-                self.image_status.setText(
-                    "Image: set it again (tiled mode replaced it)"
-                )
-                self.image_status.setStyleSheet("color: orange;")
-            self.progress_bar.setVisible(False)
+    def _show_tiled_result(self, worker, job):
+        """Add the saved masks to the map and describe them.
+
+        Args:
+            worker: The finished worker.
+            job: The settings stored by :meth:`segment_by_text_tiled`.
+        """
+        output_path = job["output_path"]
+        file_name = os.path.basename(output_path)
+        layer_name = "samgeo_masks" if job["use_temp_file"] else file_name
+        failures = worker.failures
+        for message in failures:
+            self.log_message(message, level=Qgis.MessageLevel.Warning)
+        self.last_prompt_type = PROMPT_TEXT
+        self.mask_source_path = job["source"]
+
+        num_objects = worker.num_objects
+        if job["is_raster"]:
+            result_layer = QgsRasterLayer(output_path, layer_name)
+        else:
+            # Tiled masks have no per-mask scores.
+            self._attach_mask_attributes(output_path, None, job["source"])
+            result_layer = QgsVectorLayer(output_path, layer_name, "ogr")
+            num_objects = result_layer.featureCount() if result_layer.isValid() else 0
+
+        if self.add_to_map_check.isChecked() and result_layer.isValid():
+            QgsProject.instance().addMapLayer(result_layer)
+
+        lines = list(job["summary"])
+        if failures:
+            lines.append(f"Failed tiles: {len(failures)} (skipped; see the SamGeo log)")
+        found = "unknown" if num_objects is None else num_objects
+        lines.append(f"{'Objects found' if job['is_raster'] else 'Polygons'}: {found}")
+        lines.append(f"Saved to: {output_path}")
+        self.results_text.setText("\n".join(lines) + "\n")
+
+        if failures:
+            self.text_status_label.setText(
+                f"Incomplete: {len(failures)} tile(s) failed. Saved to {file_name}"
+            )
+            self.text_status_label.setStyleSheet("color: orange;")
+        else:
+            self.text_status_label.setText(f"Done. Saved to {file_name}")
+            self.text_status_label.setStyleSheet("color: green;")
+        self.log_message(f"Tiled text segmentation saved to: {output_path}")
 
     def start_point_tool(self, foreground=True):
         """Start the point prompt tool."""
@@ -2452,6 +2477,10 @@ class SamGeoPlugin:
 
     def clear_gpu_memory(self):
         """Clear GPU memory and release CUDA resources."""
+        if self._tiled_worker is not None:
+            self.show_error("Please wait for the tiled segmentation or cancel it.")
+            return
+
         import gc
 
         cleared_items = []
