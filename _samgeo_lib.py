@@ -19,9 +19,23 @@ from typing import Optional
 import importlib
 import importlib.metadata
 import importlib.util
+import os
 import sys
 
 _CACHED: Optional[ModuleType] = None
+
+
+def _replace_missing_streams() -> None:
+    """Give Python somewhere to write when QGIS has no console.
+
+    QGIS on Windows is a GUI program, so ``sys.stdout`` and ``sys.stderr`` are
+    ``None`` there. The progress bars shown while model weights download write
+    to ``sys.stderr`` and fail with "'NoneType' object has no attribute
+    'write'".
+    """
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
 
 
 def _ensure_venv_on_path() -> bool:
@@ -134,6 +148,8 @@ def get_samgeo() -> ModuleType:
     Return the external `samgeo` library module.
     """
     global _CACHED
+    _replace_missing_streams()
+
     if _CACHED is not None:
         return _CACHED
 
